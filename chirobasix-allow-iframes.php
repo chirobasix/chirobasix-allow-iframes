@@ -1,13 +1,15 @@
 <?php
 /**
  * Plugin Name: CHIROBASIX - Allow iFrames
- * Description: Grants the `unfiltered_html` capability to administrators
- *              and whitelists trusted iframe hosts (RSS.com, YouTube, Vimeo,
- *              Spotify, Apple Podcasts) so podcast embed codes save correctly
- *              when written via the WordPress REST API. WP Engine disables
- *              `unfiltered_html` by default — this plugin reinstates it for
- *              trusted admin users only.
- * Version: 1.0.0
+ * Description: Lets podcast embed_code iframes survive WordPress's REST API
+ *              kses stripping. Three layers:
+ *              (1) re-grants `unfiltered_html` to admins (WP Engine disables
+ *              by default), (2) whitelists iframe in kses for context=post,
+ *              (3) restores the original iframe via `rest_after_insert_podcast`
+ *              when it was stripped — this last layer handles users below
+ *              admin role (e.g. authors) where the cap grant alone isn't
+ *              enough. Trusted-host enforcement is the same in all layers.
+ * Version: 1.1.0
  * Author: ChiroBasix
  * GitHub Repo: chirobasix/chirobasix-allow-iframes
  */
@@ -63,7 +65,6 @@ class CBX_Allow_Iframes_Updater {
         ) );
 
         if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
-            // Cache the failure briefly so we don't hammer the API
             set_transient( self::TRANSIENT, array( 'tag_name' => '0.0.0' ), 30 * MINUTE_IN_SECONDS );
             return false;
         }
@@ -82,7 +83,6 @@ class CBX_Allow_Iframes_Updater {
             return;
         }
 
-        // Background schedule check (no manual trigger)
         if ( ! isset( $_GET['cbx_allow_iframes_update'] ) ) {
             $release = $this->get_latest_release();
             if ( ! $release ) {
@@ -98,7 +98,6 @@ class CBX_Allow_Iframes_Updater {
             return;
         }
 
-        // Manual trigger: ?cbx_allow_iframes_update=1
         check_admin_referer( 'cbx_allow_iframes_update' );
 
         delete_transient( self::TRANSIENT );
@@ -120,7 +119,6 @@ class CBX_Allow_Iframes_Updater {
     private function do_update( $release ) {
         $remote_version = ltrim( $release['tag_name'], 'vV' );
 
-        // Download the raw PHP file from the release (single-file mu-plugin)
         $raw_url = sprintf(
             'https://raw.githubusercontent.com/%s/%s/%s/chirobasix-allow-iframes.php',
             self::GITHUB_OWNER,
@@ -139,12 +137,10 @@ class CBX_Allow_Iframes_Updater {
 
         $new_content = wp_remote_retrieve_body( $response );
 
-        // Sanity check: must contain our plugin header
         if ( false === strpos( $new_content, 'CHIROBASIX - Allow iFrames' ) ) {
             return;
         }
 
-        // Write the updated file
         global $wp_filesystem;
         if ( empty( $wp_filesystem ) ) {
             require_once ABSPATH . 'wp-admin/includes/file.php';
@@ -173,10 +169,49 @@ class CBX_Allow_Iframes_Updater {
 
 new CBX_Allow_Iframes_Updater();
 
-// ─── unfiltered_html grant ───────────────────────────────────────────────────
-// WP Engine maps `unfiltered_html` to `do_not_allow` for all roles by default.
-// Re-grant it to anyone with `manage_options` (Administrators) so REST API
-// writes don't get iframes stripped by `wp_kses_post()`.
+// ─── Trusted iframe host allow-list ──────────────────────────────────────────
+// Shared by every layer below. If the iframe's src host isn't in this list,
+// the iframe gets stripped — that's our XSS protection.
+
+function cbx_allow_iframes_trusted_hosts(): array {
+    return array(
+        'player.rss.com',
+        'rss.com',
+        'www.youtube.com',
+        'youtube.com',
+        'youtu.be',
+        'player.vimeo.com',
+        'vimeo.com',
+        'open.spotify.com',
+        'embed.podcasts.apple.com',
+    );
+}
+
+function cbx_allow_iframes_is_trusted_iframe( string $html ): bool {
+    if ( stripos( $html, '<iframe' ) === false ) {
+        return false;
+    }
+    if ( ! preg_match( '/<iframe[^>]+src=["\']([^"\']+)["\']/i', $html, $matches ) ) {
+        return false;
+    }
+    $host = parse_url( $matches[1], PHP_URL_HOST );
+    if ( ! $host ) {
+        return false;
+    }
+    $host    = strtolower( $host );
+    $allowed = cbx_allow_iframes_trusted_hosts();
+    foreach ( $allowed as $a ) {
+        if ( $host === $a || str_ends_with( $host, '.' . $a ) ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ─── Layer 1: grant `unfiltered_html` to administrators ──────────────────────
+// WP Engine maps this cap to `do_not_allow` for everyone by default. Re-grant
+// it for users who already have `manage_options` (administrators) so REST API
+// writes from admin app passwords don't get iframes stripped.
 
 add_filter( 'map_meta_cap', function ( $caps, $cap, $user_id ) {
     if ( $cap === 'unfiltered_html' ) {
@@ -187,11 +222,10 @@ add_filter( 'map_meta_cap', function ( $caps, $cap, $user_id ) {
     return $caps;
 }, 1, 3 );
 
-// ─── kses iframe whitelist ───────────────────────────────────────────────────
-// Belt-and-suspenders: even if `unfiltered_html` is somehow not granted (e.g.
-// an Editor user posting via REST), iframes from trusted hosts will still
-// survive kses. The `acf/update_value/name=embed_code` filter below enforces
-// the trusted-host check.
+// ─── Layer 2: whitelist <iframe> in kses for context=post ────────────────────
+// Belt-and-suspenders for cases where a request runs through wp_kses_post()
+// but the user lacks `unfiltered_html`. Doesn't cover every kses call site
+// in WP — that's why we also need Layer 3.
 
 add_filter( 'wp_kses_allowed_html', function ( $allowed_tags, $context ) {
     if ( $context !== 'post' ) {
@@ -219,51 +253,62 @@ add_filter( 'wp_kses_allowed_html', function ( $allowed_tags, $context ) {
     return $allowed_tags;
 }, 10, 2 );
 
-// ─── Trusted-host enforcement on ACF embed_code ──────────────────────────────
-// Restrict iframe `src` on the podcast `embed_code` field to a whitelist of
-// known audio/video hosts. Runs on every save (via REST or wp-admin) so
-// arbitrary iframes can never be stored even if the kses gate above lets
-// something through.
+// ─── Layer 3: post-write restoration on the podcast CPT ──────────────────────
+// The reliable bypass — handles users below admin role (e.g. authors, which
+// is what most practice WP users actually are). Hooks the REST API's
+// `rest_after_insert_podcast` action, which fires right after the standard
+// POST/PUT/PATCH handler has finished creating or updating a podcast post.
+// At that point ACF has already saved the (potentially kses-stripped) value
+// to postmeta. We compare what's in postmeta to what the client originally
+// sent — if it doesn't match AND the original was a trusted iframe, we
+// restore it via update_post_meta(), which writes directly without going
+// through any sanitization filter.
+//
+// XSS protection: cbx_allow_iframes_is_trusted_iframe() guarantees we'll
+// only restore iframes from hosts in our allow-list. An iframe from
+// evil.example.com would fail the check and stay stripped.
+
+add_action( 'rest_after_insert_podcast', function ( $post, $request, $creating ) {
+    unset( $creating );
+    $body = $request->get_json_params();
+    if ( empty( $body['acf']['embed_code'] ) || ! is_string( $body['acf']['embed_code'] ) ) {
+        return;
+    }
+
+    $original = $body['acf']['embed_code'];
+    if ( ! cbx_allow_iframes_is_trusted_iframe( $original ) ) {
+        return;
+    }
+
+    $current = get_post_meta( $post->ID, 'embed_code', true );
+    if ( $current === $original ) {
+        return; // already saved correctly, no intervention needed
+    }
+
+    // Direct write — bypasses kses, ACF filters, everything.
+    update_post_meta( $post->ID, 'embed_code', $original );
+
+    if ( function_exists( 'error_log' ) ) {
+        error_log( sprintf(
+            '[CBX Allow iFrames] Restored stripped iframe on podcast %d (original=%d chars, was=%d chars)',
+            $post->ID,
+            strlen( $original ),
+            strlen( (string) $current )
+        ) );
+    }
+}, 10, 3 );
+
+// ─── Layer 4: trusted-host enforcement on ACF embed_code ─────────────────────
+// Final defense — runs on every save (REST or wp-admin). If somehow an
+// untrusted iframe got through the layers above (e.g. via direct admin
+// pastes), this strips it. Doesn't affect non-iframe content.
 
 add_filter( 'acf/update_value/name=embed_code', function ( $value ) {
     if ( ! is_string( $value ) || $value === '' ) {
         return $value;
     }
-
-    $allowed_hosts = array(
-        'player.rss.com',
-        'rss.com',
-        'www.youtube.com',
-        'youtube.com',
-        'youtu.be',
-        'player.vimeo.com',
-        'vimeo.com',
-        'open.spotify.com',
-        'embed.podcasts.apple.com',
-    );
-
-    // Only enforce when the value contains an <iframe>
     if ( stripos( $value, '<iframe' ) === false ) {
         return $value;
     }
-
-    if ( ! preg_match( '/<iframe[^>]+src=["\']([^"\']+)["\']/i', $value, $matches ) ) {
-        return $value;
-    }
-
-    $src  = $matches[1];
-    $host = parse_url( $src, PHP_URL_HOST );
-    if ( ! $host ) {
-        return ''; // malformed, drop
-    }
-
-    $host = strtolower( $host );
-    foreach ( $allowed_hosts as $allowed ) {
-        if ( $host === $allowed || str_ends_with( $host, '.' . $allowed ) ) {
-            return $value; // host matches whitelist, keep the iframe
-        }
-    }
-
-    // Host not in whitelist — strip the value rather than risk XSS
-    return '';
+    return cbx_allow_iframes_is_trusted_iframe( $value ) ? $value : '';
 }, 10 );
