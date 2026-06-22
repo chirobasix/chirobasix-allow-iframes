@@ -22,7 +22,7 @@ scp chirobasix-allow-iframes.php \
 
 ## Auto-update
 
-On every wp-admin page load, if the current admin user has `manage_options`, the plugin polls `https://api.github.com/repos/chirobasix/chirobasix-allow-iframes/releases/latest` (cached 6h). When the latest release tag is newer than the local `Version` header, the plugin downloads the raw `.php` from the release tag and overwrites itself via `WP_Filesystem`.
+On every wp-admin page load, if the current admin user has `manage_options`, the plugin polls `https://api.github.com/repos/CHIROBASIX-LLC/cbx-plugins-allow-iframes/releases/latest` (cached 6h). When the latest release tag is newer than the local `Version` header, the plugin downloads the raw `.php` from the release tag and overwrites itself via `WP_Filesystem`.
 
 To ship an update:
 

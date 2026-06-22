@@ -9,9 +9,9 @@
  *              when it was stripped — this last layer handles users below
  *              admin role (e.g. authors) where the cap grant alone isn't
  *              enough. Trusted-host enforcement is the same in all layers.
- * Version: 1.1.0
+ * Version: 1.2.0
  * Author: ChiroBasix
- * GitHub Repo: chirobasix/chirobasix-allow-iframes
+ * GitHub Repo: CHIROBASIX-LLC/cbx-plugins-allow-iframes
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -23,8 +23,8 @@ defined( 'ABSPATH' ) || exit;
 
 class CBX_Allow_Iframes_Updater {
 
-    private const GITHUB_OWNER   = 'chirobasix';
-    private const GITHUB_REPO    = 'chirobasix-allow-iframes';
+    private const GITHUB_OWNER   = 'CHIROBASIX-LLC';
+    private const GITHUB_REPO    = 'cbx-plugins-allow-iframes';
     private const TRANSIENT      = 'cbx_allow_iframes_update';
     private const CHECK_INTERVAL = 6 * HOUR_IN_SECONDS;
 
